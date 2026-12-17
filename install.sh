@@ -16,7 +16,8 @@ chmod +x "$ROOT_DIR/bin/thinkflow-wine" \
          "$ROOT_DIR/bin/thinkflow-wine-update" \
          "$ROOT_DIR/bin/thinkflow-wine-inspect" \
          "$ROOT_DIR/bin/thinkflow-wine-gpu" \
-         "$ROOT_DIR/bin/thinkflow-wine-icon"
+         "$ROOT_DIR/bin/thinkflow-wine-icon" \
+         "$ROOT_DIR/bin/thinkflow-wine-menusync"
 
 mkdir -p "$LOCAL_BIN" "$APPS_DIR"
 
@@ -25,6 +26,7 @@ ln -sf "$ROOT_DIR/bin/thinkflow-wine-update" "$LOCAL_BIN/thinkflow-wine-update"
 ln -sf "$ROOT_DIR/bin/thinkflow-wine-inspect" "$LOCAL_BIN/thinkflow-wine-inspect"
 ln -sf "$ROOT_DIR/bin/thinkflow-wine-gpu" "$LOCAL_BIN/thinkflow-wine-gpu"
 ln -sf "$ROOT_DIR/bin/thinkflow-wine-icon" "$LOCAL_BIN/thinkflow-wine-icon"
+ln -sf "$ROOT_DIR/bin/thinkflow-wine-menusync" "$LOCAL_BIN/thinkflow-wine-menusync"
 
 sed "s|@LOCAL_BIN@|$LOCAL_BIN|g" "$ROOT_DIR/share/thinkflow-wine.desktop" > "$APPS_DIR/thinkflow-wine.desktop"
 chmod 644 "$APPS_DIR/thinkflow-wine.desktop"

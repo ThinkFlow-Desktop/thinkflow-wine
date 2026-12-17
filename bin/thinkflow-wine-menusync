@@ -1,0 +1,230 @@
+#!/usr/bin/env python3
+"""Scan Windows Start Menu .lnk shortcuts in a ThinkFlow Wine prefix and sync them to XDG desktop entries."""
+
+import os
+import pathlib
+import re
+import struct
+import subprocess
+import sys
+
+SKIP_NAME_PATTERNS = re.compile(
+    r"(^|\b)(uninstall|remove|readme|read me|help|manual|license|changelog|website|homepage|visit|faq|support|options|change language|custom resolution)(\b|$)",
+    re.IGNORECASE,
+)
+
+GENERIC_LINK_NAMES = {"play", "start", "launch", "run", "game"}
+
+
+def parse_lnk_target(lnk_path: pathlib.Path) -> str | None:
+    """Extract the target Windows path (e.g. C:\\...\\app.exe) from a Windows .lnk file."""
+    data = lnk_path.read_bytes()
+    if len(data) < 76 or struct.unpack_from("<I", data, 0)[0] != 0x4C:
+        return None
+
+    flags = struct.unpack_from("<I", data, 20)[0]
+    pos = 76
+
+    # Skip LinkTargetIDList if present (bit 0)
+    if flags & 0x01:
+        if pos + 2 > len(data):
+            return None
+        id_list_size = struct.unpack_from("<H", data, pos)[0]
+        pos += 2 + id_list_size
+
+    # Parse LinkInfo if present (bit 1)
+    if flags & 0x02 and pos + 28 <= len(data):
+        info_size = struct.unpack_from("<I", data, pos)[0]
+        info_flags = struct.unpack_from("<I", data, pos + 8)[0]
+        local_base_off = struct.unpack_from("<I", data, pos + 16)[0]
+        common_suffix_off = struct.unpack_from("<I", data, pos + 24)[0]
+        if (info_flags & 0x01) and local_base_off:
+            base_start = pos + local_base_off
+            base_end = data.find(b"\x00", base_start)
+            if base_end != -1:
+                base = data[base_start:base_end].decode("cp1252", errors="ignore")
+                suffix = ""
+                if common_suffix_off:
+                    s_start = pos + common_suffix_off
+                    s_end = data.find(b"\x00", s_start)
+                    if s_end != -1:
+                        suffix = data[s_start:s_end].decode("cp1252", errors="ignore")
+                full = (base + suffix).strip()
+                if full:
+                    return full
+
+    # Fallback: scan UTF-16LE or ASCII for a C:\...\.exe path
+    for pattern, enc in (
+        (rb"([A-Za-z]:\\[^\x00<>\"|?*]+\.exe)", "cp1252"),
+        (rb"([A-Za-z]\x00:\x00\\\x00(?:[^\x00]\x00)+\.\x00e\x00x\x00e\x00)", "utf-16le"),
+    ):
+        m = re.search(pattern, data, flags=re.IGNORECASE)
+        if m:
+            return m.group(1).decode(enc, errors="ignore")
+    return None
+
+
+def guess_category(name: str, target: str) -> str:
+    low = f"{name} {target}".lower()
+    if any(k in low for k in ("pdf", "office", "word", "excel", "powerpoint", "foxit", "reader", "writer", "calc")):
+        return "Office;"
+    if any(k in low for k in ("game", "nfs", "most wanted", "storm", "steam", "epic", "play")):
+        return "Game;"
+    if any(k in low for k in ("potplayer", "vlc", "media", "player", "audio", "video", "music")):
+        return "AudioVideo;"
+    if any(k in low for k in ("code", "studio", "ide", "git", "python", "dev")):
+        return "Development;"
+    if any(k in low for k in ("photo", "gimp", "paint", "affinity", "draw", "image")):
+        return "Graphics;"
+    return "Utility;"
+
+
+def slugify(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-") or "app"
+
+
+def win_to_linux(prefix: pathlib.Path, win_path: str) -> pathlib.Path | None:
+    if re.match(r"^[Cc]:[\\/]", win_path):
+        rel = win_path[3:].replace("\\", "/")
+        candidate = prefix / "drive_c" / rel
+        if candidate.is_file():
+            return candidate
+        # Case-insensitive lookup fallback
+        cur = prefix / "drive_c"
+        for part in rel.split("/"):
+            if not part:
+                continue
+            nxt = cur / part
+            if nxt.exists():
+                cur = nxt
+            else:
+                matches = [p for p in cur.iterdir() if p.name.lower() == part.lower()] if cur.is_dir() else []
+                if not matches:
+                    return None
+                cur = matches[0]
+        return cur if cur.is_file() else None
+    return None
+
+
+def main() -> int:
+    if len(sys.argv) < 3:
+        print("Usage: thinkflow-wine-menusync <space_name> <prefix_dir>", file=sys.stderr)
+        return 2
+
+    space = sys.argv[1]
+    prefix = pathlib.Path(sys.argv[2])
+    drive_c = prefix / "drive_c"
+    if not drive_c.is_dir():
+        return 0
+
+    xdg_data = pathlib.Path(os.environ.get("XDG_DATA_HOME") or pathlib.Path.home() / ".local" / "share")
+    apps_dir = xdg_data / "applications"
+    icons_dir = xdg_data / "icons" / "hicolor" / "256x256" / "apps"
+    apps_dir.mkdir(parents=True, exist_ok=True)
+    icons_dir.mkdir(parents=True, exist_ok=True)
+
+    self_dir = pathlib.Path(__file__).resolve().parent
+    icon_tool = self_dir / "thinkflow-wine-icon"
+    tf_bin = pathlib.Path.home() / ".local" / "bin" / "thinkflow-wine"
+    if not tf_bin.is_file():
+        tf_bin = self_dir / "thinkflow-wine"
+
+    # Collect Start Menu Programs roots
+    roots = [drive_c / "ProgramData" / "Microsoft" / "Windows" / "Start Menu" / "Programs"]
+    users_dir = drive_c / "users"
+    if users_dir.is_dir():
+        for u in users_dir.iterdir():
+            if u.is_dir():
+                roots.append(u / "AppData" / "Roaming" / "Microsoft" / "Windows" / "Start Menu" / "Programs")
+
+    # Skip executables already covered by a manual thinkflow-app-*.desktop launcher
+    manual_exes: set[str] = set()
+    for mf in apps_dir.glob("thinkflow-app-*.desktop"):
+        txt = mf.read_text(encoding="utf-8", errors="ignore")
+        m = re.search(r'run-app\s+"([^"]+)"', txt)
+        if m:
+            manual_exes.add(m.group(1).replace("\\", "/").lower())
+
+    seen_exes: set[str] = set()
+    created_files: set[pathlib.Path] = set()
+    added_names: list[str] = []
+
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for lnk in sorted(root.rglob("*.lnk")):
+            raw_name = lnk.stem.strip()
+            if SKIP_NAME_PATTERNS.search(raw_name):
+                continue
+            # Also skip links nested inside "Options" or "Info" subfolders
+            rel_parts = [p.lower() for p in lnk.relative_to(root).parts[:-1]]
+            if any(p in ("options", "info", "help", "documentation", "tools") for p in rel_parts):
+                continue
+
+            target = parse_lnk_target(lnk)
+            if not target or not target.lower().endswith(".exe"):
+                continue
+            low_base = pathlib.PureWindowsPath(target).name.lower()
+            if any(k in low_base for k in ("unins", "uninst", "setup", "install")):
+                continue
+
+            linux_exe = win_to_linux(prefix, target)
+            if not linux_exe:
+                continue
+
+            norm_exe = target.replace("\\", "/").lower()
+            if norm_exe in manual_exes or norm_exe in seen_exes:
+                continue
+            seen_exes.add(norm_exe)
+
+            app_name = raw_name
+            if raw_name.lower() in GENERIC_LINK_NAMES and lnk.parent != root:
+                app_name = lnk.parent.name.strip()
+
+            slug = slugify(app_name)
+            desktop_path = apps_dir / f"thinkflow-auto-{space}-{slug}.desktop"
+            created_files.add(desktop_path)
+
+            icon_val = "application-x-ms-dos-executable"
+            if icon_tool.is_file():
+                out_icon = icons_dir / f"thinkflow-auto-{space}-{slug}.png"
+                res = subprocess.run(
+                    [str(icon_tool), str(linux_exe), str(out_icon)],
+                    capture_output=True,
+                    text=True,
+                )
+                if res.returncode == 0 and res.stdout.strip() and pathlib.Path(res.stdout.strip()).is_file():
+                    icon_val = res.stdout.strip()
+
+            desktop_exe = target.replace("\\", "/")
+            cat = guess_category(app_name, target)
+            content = "\n".join(
+                [
+                    "[Desktop Entry]",
+                    "Type=Application",
+                    f"Name={app_name}",
+                    f"Comment=Jalankan {app_name} melalui ThinkFlow Wine (space: {space})",
+                    f'Exec={tf_bin} --space {space} run-app "{desktop_exe}" %F',
+                    f"Icon={icon_val}",
+                    "Terminal=false",
+                    "StartupNotify=true",
+                    f"Categories={cat}",
+                    "",
+                ]
+            )
+            desktop_path.write_text(content, encoding="utf-8")
+            desktop_path.chmod(0o644)
+            added_names.append(app_name)
+
+    # Remove stale auto-generated desktop files for this space
+    for existing in apps_dir.glob(f"thinkflow-auto-{space}-*.desktop"):
+        if existing not in created_files:
+            existing.unlink(missing_ok=True)
+
+    for n in added_names:
+        print(f" + {n}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

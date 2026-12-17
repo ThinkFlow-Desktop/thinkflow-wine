@@ -150,6 +150,10 @@ ensure_runtime() {
 install_graphics_layers() {
   local prefix="$1"
   local marker="$prefix/.thinkflow-layers"
+  if [ -f "$marker" ] && [ -z "${THINKFLOW_WINE_RENDERER:-}" ]; then
+    return 0
+  fi
+
   local renderer
   renderer="$("$SELF_DIR/thinkflow-wine-gpu" --renderer 2>/dev/null || echo wined3d)"
 
@@ -252,6 +256,12 @@ PY
 }
 
 refresh_kde_menu() {
+  if [ -x "$SELF_DIR/thinkflow-wine-menusync" ] && [ -d "$DATA_DIR/prefixes" ]; then
+    for d in "$DATA_DIR/prefixes"/*; do
+      [ -d "$d" ] || continue
+      "$SELF_DIR/thinkflow-wine-menusync" "$(basename "$d")" "$d" >/dev/null 2>&1 || true
+    done
+  fi
   fix_generated_desktop_entries
   if command -v update-desktop-database >/dev/null 2>&1; then
     update-desktop-database "${XDG_DATA_HOME:-$HOME/.local/share}/applications" >/dev/null 2>&1 || true
@@ -293,12 +303,12 @@ cmd_list() {
     done < <(find "$prog_dir" -type f -name '*.desktop' | sort)
   fi
   if [ -d "$apps_dir" ]; then
-    for f in "$apps_dir"/thinkflow-app-*.desktop; do
+    for f in "$apps_dir"/thinkflow-app-*.desktop "$apps_dir"/thinkflow-auto-*.desktop; do
       [ -f "$f" ] || continue
       found=1
       local name
       name="$(sed -n 's/^Name=//p' "$f" | head -n 1)"
-      printf ' - %s [launcher] (%s)\n' "${name:-$(basename "$f")}" "$f"
+      printf ' - %s (%s)\n' "${name:-$(basename "$f")}" "$f"
     done
   fi
   if [ "$found" -eq 0 ]; then
@@ -876,15 +886,5 @@ fi
 "$WINESERVER_BIN" -w >/dev/null 2>&1 || true
 
 if [ -f "$TARGET" ]; then
-  WINEPREFIX="$PREFIX" WINEDEBUG=-all "$WINE_BIN" winemenubuilder -a -r >/dev/null 2>&1 || true
-  "$WINESERVER_BIN" -w >/dev/null 2>&1 || true
-fi
-
-AFTER_COUNT=0
-if [ -d "$APPS_WINE_DIR" ]; then
-  AFTER_COUNT="$(find "$APPS_WINE_DIR" -type f -name '*.desktop' 2>/dev/null | wc -l)"
-fi
-
-if [ "$AFTER_COUNT" -ne "$BEFORE_COUNT" ]; then
   refresh_kde_menu
 fi
