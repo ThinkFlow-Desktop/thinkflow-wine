@@ -15,9 +15,9 @@ usage() {
 ThinkFlow Wine - Windows compatibility layer terisolasi
 
 Penggunaan:
-  thinkflow-wine [--space NAMA] [--engine ENGINE] [--display xwayland|wayland|desktop] <file.exe|...> [arg...]
-  thinkflow-wine [--space NAMA] [--engine ENGINE] [--display xwayland|wayland|desktop] run-app <win_exe_path> [file_linux...]
-  thinkflow-wine set-display [--space NAMA] <xwayland|wayland|desktop> [WxH]
+  thinkflow-wine [--space NAMA] [--engine ENGINE] [--display auto|wayland|xwayland|desktop] <file.exe|...> [arg...]
+  thinkflow-wine [--space NAMA] [--engine ENGINE] [--display auto|wayland|xwayland|desktop] run-app <win_exe_path> [file_linux...]
+  thinkflow-wine set-display [--space NAMA] <auto|wayland|xwayland|desktop> [WxH]
   thinkflow-wine update [--check] [--channel staging-tkg|staging|vanilla]
   thinkflow-wine engines
   thinkflow-wine register-engine <NAMA> <path_runtime_wine>
@@ -59,11 +59,11 @@ apply_display_mode() {
   local prefix="$1"
   local mode="${DISPLAY_OVERRIDE:-}"
   if [ -z "$mode" ] && [ -f "$prefix/.thinkflow-display" ]; then
-    mode="$(cat "$prefix/.thinkflow-display" 2>/dev/null || echo xwayland)"
+    mode="$(cat "$prefix/.thinkflow-display" 2>/dev/null || echo auto)"
   fi
-  [ -n "$mode" ] || mode="xwayland"
+  [ -n "$mode" ] || mode="auto"
 
-  if [ "$mode" = "wayland" ] && [ -n "${WAYLAND_DISPLAY:-}" ]; then
+  if { [ "$mode" = "auto" ] || [ "$mode" = "wayland" ]; } && [ -n "${WAYLAND_DISPLAY:-}" ]; then
     unset DISPLAY
   fi
 }
@@ -72,9 +72,9 @@ cmd_set_display() {
   local mode="${1:-}"
   local res="${2:-}"
   case "$mode" in
-    xwayland|wayland|desktop) ;;
+    auto|xwayland|wayland|desktop) ;;
     *)
-      echo "Penggunaan: thinkflow-wine set-display [--space NAMA] <xwayland|wayland|desktop> [WxH]" >&2
+      echo "Penggunaan: thinkflow-wine set-display [--space NAMA] <auto|wayland|xwayland|desktop> [WxH]" >&2
       exit 2
       ;;
   esac
@@ -874,6 +874,11 @@ else
 fi
 
 "$WINESERVER_BIN" -w >/dev/null 2>&1 || true
+
+if [ -f "$TARGET" ]; then
+  WINEPREFIX="$PREFIX" WINEDEBUG=-all "$WINE_BIN" winemenubuilder -a -r >/dev/null 2>&1 || true
+  "$WINESERVER_BIN" -w >/dev/null 2>&1 || true
+fi
 
 AFTER_COUNT=0
 if [ -d "$APPS_WINE_DIR" ]; then
