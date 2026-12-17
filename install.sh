@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "$0")" && pwd)"
+LOCAL_BIN="$HOME/.local/bin"
+APPS_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+
+chmod +x "$ROOT_DIR/bin/thinkflow-wine" \
+         "$ROOT_DIR/bin/thinkflow-wine-update" \
+         "$ROOT_DIR/bin/thinkflow-wine-inspect"
+
+mkdir -p "$LOCAL_BIN" "$APPS_DIR"
+
+ln -sf "$ROOT_DIR/bin/thinkflow-wine" "$LOCAL_BIN/thinkflow-wine"
+ln -sf "$ROOT_DIR/bin/thinkflow-wine-update" "$LOCAL_BIN/thinkflow-wine-update"
+ln -sf "$ROOT_DIR/bin/thinkflow-wine-inspect" "$LOCAL_BIN/thinkflow-wine-inspect"
+
+install -m 644 "$ROOT_DIR/share/thinkflow-wine.desktop" "$APPS_DIR/thinkflow-wine.desktop"
+
+for mime in application/x-ms-dos-executable application/x-msi application/x-ms-shortcut application/x-bat application/x-mswinurl; do
+  xdg-mime default thinkflow-wine.desktop "$mime" || true
+done
+
+if command -v kbuildsycoca6 >/dev/null 2>&1; then
+  kbuildsycoca6 --noincremental >/dev/null 2>&1 || true
+fi
+
+if [ "${1:-}" != "--no-download" ]; then
+  "$LOCAL_BIN/thinkflow-wine-update"
+fi
+
+echo "ThinkFlow Wine selesai dipasang."

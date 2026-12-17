@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+"""Inspect Windows .exe / .msi files for architecture and installer type."""
+
+import json
+import os
+import pathlib
+import struct
+import sys
+
+INSTALLER_SIGNATURES = (
+    (b"Inno Setup", "Inno Setup", "/SILENT"),
+    (b"NullsoftInst", "NSIS", "/S"),
+    (b"InstallShield", "InstallShield", "/s"),
+    (b"WISE", "Wise Installer", "/s"),
+    (b"7z\xbc\xaf\x27\x1c", "7-Zip SFX", "-y"),
+)
+
+ARCH_NAMES = {
+    0x014C: "x86 (32-bit)",
+    0x8664: "x64 (64-bit)",
+    0xAA64: "ARM64",
+    0x01C4: "ARM",
+}
+
+
+def inspect_pe(path: pathlib.Path) -> dict:
+    """Read PE header and scan for common installer signatures."""
+    info = {
+        "file": str(path),
+        "kind": "exe",
+        "arch": "unknown",
+        "installer": None,
+        "quiet_flag": None,
+    }
+    with path.open("rb") as f:
+        dos = f.read(64)
+        if len(dos) < 64 or dos[:2] != b"MZ":
+            info["kind"] = "unknown"
+            return info
+        pe_offset = struct.unpack("<I", dos[60:64])[0]
+        f.seek(pe_offset)
+        pe_sig = f.read(6)
+        if len(pe_sig) < 6 or pe_sig[:4] != b"PE\x00\x00":
+            return info
+        machine = struct.unpack("<H", pe_sig[4:6])[0]
+        info["arch"] = ARCH_NAMES.get(machine, f"0x{machine:04x}")
+
+        f.seek(0)
+        head_chunk = f.read(4 * 1024 * 1024)
+        for sig, name, quiet in INSTALLER_SIGNATURES:
+            if sig in head_chunk:
+                info["installer"] = name
+                info["quiet_flag"] = quiet
+                break
+    return info
+
+
+def inspect_file(file_path: str) -> dict:
+    """Inspect an executable or MSI installer."""
+    path = pathlib.Path(file_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"File not found: {file_path}")
+    ext = path.suffix.lower()
+    if ext == ".msi":
+        return {
+            "file": str(path),
+            "kind": "msi",
+            "arch": "x86/x64",
+            "installer": "Windows Installer (MSI)",
+            "quiet_flag": "/qn",
+        }
+    if ext in (".bat", ".cmd"):
+        return {
+            "file": str(path),
+            "kind": ext.lstrip("."),
+            "arch": "script",
+            "installer": None,
+            "quiet_flag": None,
+        }
+    return inspect_pe(path)
+
+
+def main() -> int:
+    args = sys.argv[1:]
+    as_json = "--json" in args
+    targets = [a for a in args if a != "--json"]
+    if not targets:
+        print("Usage: thinkflow-wine-inspect [--json] <file>", file=sys.stderr)
+        return 2
+    try:
+        result = inspect_file(targets[0])
+    except Exception as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    if as_json:
+        print(json.dumps(result, indent=2))
+    else:
+        print(f"File      : {os.path.basename(result['file'])}")
+        print(f"Tipe      : {result['kind']}")
+        print(f"Arsitektur: {result['arch']}")
+        if result["installer"]:
+            print(f"Installer : {result['installer']} (quiet: {result['quiet_flag']})")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
