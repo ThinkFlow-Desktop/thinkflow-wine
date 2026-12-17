@@ -63,7 +63,7 @@ apply_display_mode() {
   fi
   [ -n "$mode" ] || mode="auto"
 
-  if { [ "$mode" = "auto" ] || [ "$mode" = "wayland" ]; } && [ -n "${WAYLAND_DISPLAY:-}" ]; then
+  if [ "$mode" = "wayland" ] && [ -n "${WAYLAND_DISPLAY:-}" ]; then
     unset DISPLAY
   fi
 }
