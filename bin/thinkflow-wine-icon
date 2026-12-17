@@ -1,0 +1,179 @@
+#!/usr/bin/env python3
+"""Extract the highest-resolution application icon from a Windows PE (.exe/.dll)."""
+
+import pathlib
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+
+RT_ICON = 3
+RT_GROUP_ICON = 14
+
+
+def rva_to_offset(rva: int, sections: list[tuple[int, int, int, int]]) -> int:
+    for vaddr, vsize, raw_ptr, raw_size in sections:
+        span = max(vsize, raw_size)
+        if vaddr <= rva < vaddr + span:
+            return raw_ptr + (rva - vaddr)
+    raise ValueError(f"RVA 0x{rva:x} not mapped to any section")
+
+
+def parse_rsrc_dir(data: bytes, rsrc_base: int, offset: int) -> list[tuple[int, bool, int]]:
+    entries = []
+    pos = rsrc_base + offset
+    if pos + 16 > len(data):
+        return entries
+    _, _, _, _, named_cnt, id_cnt = struct.unpack_from("<IIHHHH", data, pos)
+    total = named_cnt + id_cnt
+    for i in range(total):
+        epos = pos + 16 + i * 8
+        if epos + 8 > len(data):
+            break
+        name_or_id, data_or_sub = struct.unpack_from("<II", data, epos)
+        is_dir = bool(data_or_sub & 0x80000000)
+        child_off = data_or_sub & 0x7FFFFFFF
+        entries.append((name_or_id, is_dir, child_off))
+    return entries
+
+
+def extract_ico_bytes(pe_path: pathlib.Path) -> bytes | None:
+    data = pe_path.read_bytes()
+    if len(data) < 64 or data[:2] != b"MZ":
+        return None
+    pe_off = struct.unpack_from("<I", data, 60)[0]
+    if pe_off + 24 > len(data) or data[pe_off : pe_off + 4] != b"PE\x00\x00":
+        return None
+
+    num_sections = struct.unpack_from("<H", data, pe_off + 6)[0]
+    opt_size = struct.unpack_from("<H", data, pe_off + 20)[0]
+    opt_off = pe_off + 24
+    magic = struct.unpack_from("<H", data, opt_off)[0]
+    if magic == 0x10B:  # PE32
+        dd_off = opt_off + 96
+    elif magic == 0x20B:  # PE32+
+        dd_off = opt_off + 112
+    else:
+        return None
+
+    # Resource table is DataDirectory[2]
+    rsrc_rva, rsrc_size = struct.unpack_from("<II", data, dd_off + 2 * 8)
+    if rsrc_rva == 0 or rsrc_size == 0:
+        return None
+
+    sec_off = opt_off + opt_size
+    sections = []
+    for i in range(num_sections):
+        s = sec_off + i * 40
+        vsize, vaddr, raw_size, raw_ptr = struct.unpack_from("<IIII", data, s + 8)
+        sections.append((vaddr, vsize, raw_ptr, raw_size))
+
+    rsrc_base = rva_to_offset(rsrc_rva, sections)
+
+    def read_leaf(entry_off: int) -> bytes:
+        data_rva, size, _, _ = struct.unpack_from("<IIII", data, rsrc_base + entry_off)
+        off = rva_to_offset(data_rva, sections)
+        return data[off : off + size]
+
+    icons: dict[int, bytes] = {}
+    groups: list[bytes] = []
+
+    for type_id, is_dir, child_off in parse_rsrc_dir(data, rsrc_base, 0):
+        if not is_dir or type_id not in (RT_ICON, RT_GROUP_ICON):
+            continue
+        for res_id, is_dir2, lang_dir_off in parse_rsrc_dir(data, rsrc_base, child_off):
+            if not is_dir2:
+                continue
+            langs = parse_rsrc_dir(data, rsrc_base, lang_dir_off)
+            if not langs:
+                continue
+            _, is_dir3, leaf_off = langs[0]
+            if is_dir3:
+                continue
+            blob = read_leaf(leaf_off)
+            if type_id == RT_ICON:
+                icons[res_id] = blob
+            else:
+                groups.append(blob)
+
+    if not groups or not icons:
+        return None
+
+    # Build a valid .ico from the first icon group
+    grp = groups[0]
+    if len(grp) < 6:
+        return None
+    _, res_type, count = struct.unpack_from("<HHH", grp, 0)
+    if res_type != 1 or count == 0:
+        return None
+
+    frames = []
+    for i in range(count):
+        off = 6 + i * 14
+        if off + 14 > len(grp):
+            break
+        w, h, colors, resv, planes, bpp, size, icon_id = struct.unpack_from("<BBBBHHIH", grp, off)
+        img = icons.get(icon_id)
+        if img:
+            frames.append((w, h, colors, resv, planes, bpp, img))
+
+    if not frames:
+        return None
+
+    # Assemble ICO header + directory + payloads
+    out = bytearray(struct.pack("<HHH", 0, 1, len(frames)))
+    img_offset = 6 + 16 * len(frames)
+    for w, h, colors, resv, planes, bpp, img in frames:
+        out += struct.pack("<BBBBHHII", w, h, colors, resv, planes, bpp, len(img), img_offset)
+        img_offset += len(img)
+    for _, _, _, _, _, _, img in frames:
+        out += img
+    return bytes(out)
+
+
+def main() -> int:
+    if len(sys.argv) < 3:
+        print("Usage: thinkflow-wine-icon <file.exe> <output.png|output.ico>", file=sys.stderr)
+        return 2
+    pe_path = pathlib.Path(sys.argv[1])
+    out_path = pathlib.Path(sys.argv[2])
+    if not pe_path.is_file():
+        return 1
+
+    ico_bytes = extract_ico_bytes(pe_path)
+    if not ico_bytes:
+        return 1
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    if out_path.suffix.lower() == ".ico":
+        out_path.write_bytes(ico_bytes)
+        print(str(out_path))
+        return 0
+
+    converter = shutil.which("magick") or shutil.which("convert")
+    if converter:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_ico = pathlib.Path(tmp) / "icon.ico"
+            tmp_ico.write_bytes(ico_bytes)
+            # Extract all frames and pick the largest PNG
+            res = subprocess.run(
+                [converter, str(tmp_ico), str(pathlib.Path(tmp) / "frame.png")],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            pngs = sorted(pathlib.Path(tmp).glob("frame*.png"), key=lambda p: p.stat().st_size, reverse=True)
+            if res.returncode == 0 and pngs:
+                shutil.copy2(pngs[0], out_path)
+                print(str(out_path))
+                return 0
+
+    # Fallback: save as .ico next to requested path
+    fallback = out_path.with_suffix(".ico")
+    fallback.write_bytes(ico_bytes)
+    print(str(fallback))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

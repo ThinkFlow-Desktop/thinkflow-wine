@@ -448,6 +448,15 @@ cmd_run_app() {
     fi
   done
 
+  if [[ "$app" == [Cc]:\\* ]]; then
+    local rel_path="${app#?:\\}"
+    rel_path="${rel_path//\\//}"
+    local linux_exe="$prefix/drive_c/$rel_path"
+    if [ -d "$(dirname "$linux_exe")" ]; then
+      cd "$(dirname "$linux_exe")"
+    fi
+  fi
+
   if [ "${#win_args[@]}" -eq 0 ]; then
     "$WINE_BIN" "$app"
   else
@@ -456,7 +465,7 @@ cmd_run_app() {
 }
 
 cmd_add_launcher() {
-  local name="" exe="" icon="application-x-ms-dos-executable" categories="Utility;" mime=""
+  local name="" exe="" icon="" categories="Utility;" mime=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --name) name="${2:-}"; shift 2 ;;
@@ -475,10 +484,27 @@ cmd_add_launcher() {
   local slug
   slug="$(printf '%s' "$name" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/-/g; s/^-+|-+$//g')"
   local apps_dir="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
-  mkdir -p "$apps_dir"
+  local icons_dir="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/256x256/apps"
+  mkdir -p "$apps_dir" "$icons_dir"
   local desktop_file="$apps_dir/thinkflow-app-${slug}.desktop"
   local self_bin="${HOME}/.local/bin/thinkflow-wine"
   [ -x "$self_bin" ] || self_bin="$SELF_DIR/thinkflow-wine"
+
+  if [ -z "$icon" ]; then
+    local linux_exe="$exe"
+    if [[ "$exe" == [Cc]:\\* ]]; then
+      local rel="${exe#?:\\}"
+      linux_exe="$DATA_DIR/prefixes/$SPACE/drive_c/${rel//\\//}"
+    fi
+    if [ -f "$linux_exe" ] && [ -x "$SELF_DIR/thinkflow-wine-icon" ]; then
+      local extracted
+      extracted="$("$SELF_DIR/thinkflow-wine-icon" "$linux_exe" "$icons_dir/thinkflow-app-${slug}.png" 2>/dev/null || true)"
+      if [ -n "$extracted" ] && [ -f "$extracted" ]; then
+        icon="$extracted"
+      fi
+    fi
+    [ -n "$icon" ] || icon="application-x-ms-dos-executable"
+  fi
 
   [[ "$categories" == *";" ]] || categories="${categories};"
 
