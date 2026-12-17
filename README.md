@@ -1,6 +1,6 @@
 # ThinkFlow Wine
 
-Lapisan kompatibilitas Windows terisolasi untuk **Debian 13 / KDE Plasma**, terinspirasi dari mekanisme **Raye Wine**:
+Lapisan kompatibilitas Windows terisolasi yang praktis, mandiri, dan selalu dapat diperbarui mengikuti rilis Wine terbaru:
 
 - **Terisolasi penuh:** Runtime Wine, DXVK, dan VKD3D-Proton dipasang di `~/.local/opt/thinkflow-wine` tanpa menyentuh paket Wine sistem.
 - **WoW64:** Mendukung aplikasi Windows 64-bit dan 32-bit tanpa perlu library sistem `i386`.
