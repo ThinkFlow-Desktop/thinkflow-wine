@@ -15,14 +15,23 @@ usage() {
 ThinkFlow Wine - Windows compatibility layer terisolasi
 
 Penggunaan:
-  thinkflow-wine [--space NAMA] <file.exe|file.msi|file.lnk|file.bat> [arg...]
+  thinkflow-wine [--space NAMA] [--engine ENGINE] <file.exe|file.msi|file.lnk|file.bat> [arg...]
+  thinkflow-wine [--space NAMA] [--engine ENGINE] run-app <win_exe_path> [file_linux...]
   thinkflow-wine update [--check] [--channel staging-tkg|staging|vanilla]
+  thinkflow-wine engines
+  thinkflow-wine register-engine <NAMA> <path_runtime_wine>
+  thinkflow-wine remove-engine <NAMA>
   thinkflow-wine inspect <file.exe|file.msi>
   thinkflow-wine gpu [--json]
   thinkflow-wine status
   thinkflow-wine list
   thinkflow-wine spaces
+  thinkflow-wine init-space <NAMA> [--preset default|office|game] [--engine <ENGINE>]
   thinkflow-wine remove-space <NAMA>
+  thinkflow-wine install-fonts [--space NAMA] <folder_font>
+  thinkflow-wine add-launcher --name <NAMA> --exe <EXE> [--space NAMA] [--icon <IKON>] [--categories <CAT>] [--mime <MIME>]
+  thinkflow-wine remove-launcher <slug>
+  thinkflow-wine tricks [--space NAMA] <paket/verb...>
   thinkflow-wine sync-menu
   thinkflow-wine cfg [--space NAMA]
   thinkflow-wine regedit [--space NAMA]
@@ -30,10 +39,40 @@ Penggunaan:
 EOF
 }
 
+ENGINES_DIR="$OPT_DIR/engines"
+ENGINE_OVERRIDE=""
+
+resolve_engine() {
+  local prefix="$DATA_DIR/prefixes/$SPACE"
+  local eng="${ENGINE_OVERRIDE:-}"
+  if [ -z "$eng" ] && [ -f "$prefix/.thinkflow-engine" ]; then
+    eng="$(cat "$prefix/.thinkflow-engine" 2>/dev/null || echo default)"
+  fi
+  [ -n "$eng" ] || eng="default"
+
+  if [ "$eng" = "default" ]; then
+    RUNTIME_BIN="$OPT_DIR/runtime/bin"
+  elif [ -d "$ENGINES_DIR/$eng/bin" ]; then
+    RUNTIME_BIN="$(readlink -f "$ENGINES_DIR/$eng")/bin"
+  else
+    echo "Error: engine '$eng' tidak ditemukan. Lihat daftar dengan 'thinkflow-wine engines'." >&2
+    exit 2
+  fi
+  WINE_BIN="$RUNTIME_BIN/wine"
+  WINESERVER_BIN="$RUNTIME_BIN/wineserver"
+}
+
 ensure_runtime() {
+  resolve_engine
   if [ ! -x "$WINE_BIN" ]; then
-    echo "Runtime ThinkFlow Wine belum terpasang. Menjalankan 'thinkflow-wine update'..." >&2
-    "$SELF_DIR/thinkflow-wine-update"
+    if [ "${ENGINE_OVERRIDE:-default}" = "default" ]; then
+      echo "Runtime ThinkFlow Wine belum terpasang. Menjalankan 'thinkflow-wine update'..." >&2
+      "$SELF_DIR/thinkflow-wine-update"
+      resolve_engine
+    else
+      echo "Error: binary Wine tidak ditemukan di '$WINE_BIN'." >&2
+      exit 1
+    fi
   fi
 }
 
@@ -171,15 +210,29 @@ print("VKD3D-Proton        :", d.get("vkd3d", "-"))
 
 cmd_list() {
   local prog_dir="$APPS_WINE_DIR/Programs"
-  if [ ! -d "$prog_dir" ]; then
-    echo "Belum ada aplikasi Windows di menu aplikasi."
-    return 0
+  local apps_dir="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+  local found=0
+  if [ -d "$prog_dir" ]; then
+    while IFS= read -r f; do
+      [ -f "$f" ] || continue
+      found=1
+      local name
+      name="$(sed -n 's/^Name=//p' "$f" | head -n 1)"
+      printf ' - %s (%s)\n' "${name:-$(basename "$f")}" "$f"
+    done < <(find "$prog_dir" -type f -name '*.desktop' | sort)
   fi
-  find "$prog_dir" -type f -name '*.desktop' | sort | while read -r f; do
-    local name
-    name="$(sed -n 's/^Name=//p' "$f" | head -n 1)"
-    printf ' - %s (%s)\n' "${name:-$(basename "$f")}" "$f"
-  done
+  if [ -d "$apps_dir" ]; then
+    for f in "$apps_dir"/thinkflow-app-*.desktop; do
+      [ -f "$f" ] || continue
+      found=1
+      local name
+      name="$(sed -n 's/^Name=//p' "$f" | head -n 1)"
+      printf ' - %s [launcher] (%s)\n' "${name:-$(basename "$f")}" "$f"
+    done
+  fi
+  if [ "$found" -eq 0 ]; then
+    echo "Belum ada aplikasi Windows di menu aplikasi."
+  fi
 }
 
 cmd_spaces() {
@@ -190,11 +243,96 @@ cmd_spaces() {
   fi
   for d in "$pdir"/*; do
     [ -d "$d" ] || continue
-    local name renderer
+    local name renderer preset engine
     name="$(basename "$d")"
     renderer="$(cat "$d/.thinkflow-layers" 2>/dev/null || echo '-')"
-    printf ' - %s (renderer: %s)\n' "$name" "$renderer"
+    preset="$(cat "$d/.thinkflow-preset" 2>/dev/null || echo 'default')"
+    engine="$(cat "$d/.thinkflow-engine" 2>/dev/null || echo 'default')"
+    printf ' - %s (preset: %s, engine: %s, renderer: %s)\n' "$name" "$preset" "$engine" "$renderer"
   done
+}
+
+apply_preset() {
+  local prefix="$1"
+  local preset="$2"
+  local reg_tmp
+  reg_tmp="$(mktemp /tmp/thinkflow-preset-XXXXXX.reg)"
+  case "$preset" in
+    office)
+      cat <<'REG' > "$reg_tmp"
+Windows Registry Editor Version 5.00
+
+[HKEY_CURRENT_USER\Software\Wine\DllOverrides]
+"*ctfmon.exe"="builtin"
+"*findfast.exe"="builtin"
+"*mosearch.exe"="builtin"
+"atl"="native,builtin"
+"concrt140"="native,builtin"
+"crypt32"="native,builtin"
+"hhctrl.ocx"="native,builtin"
+"hlink"="native,builtin"
+"itss"="native,builtin"
+"mlang"="native,builtin"
+"msvcp140"="native,builtin"
+"msxml6"="native,builtin"
+"odbc32"="native,builtin"
+
+[HKEY_CURRENT_USER\Control Panel\Desktop]
+"FontSmoothing"="2"
+"FontSmoothingType"=dword:00000002
+"FontSmoothingGamma"=dword:00000578
+"FontSmoothingOrientation"=dword:00000001
+REG
+      WINEPREFIX="$prefix" WINEDEBUG=-all "$WINE_BIN" regedit /S "$reg_tmp" >/dev/null 2>&1 || true
+      ;;
+    game)
+      cat <<'REG' > "$reg_tmp"
+Windows Registry Editor Version 5.00
+
+[HKEY_CURRENT_USER\Software\Wine\WineDbg]
+"ShowCrashDialog"=dword:00000000
+REG
+      WINEPREFIX="$prefix" WINEDEBUG=-all "$WINE_BIN" regedit /S "$reg_tmp" >/dev/null 2>&1 || true
+      ;;
+    default)
+      ;;
+    *)
+      rm -f "$reg_tmp"
+      echo "Error: preset tidak dikenal '$preset' (pilih: default, office, game)" >&2
+      exit 2
+      ;;
+  esac
+  rm -f "$reg_tmp"
+  printf '%s\n' "$preset" > "$prefix/.thinkflow-preset"
+}
+
+cmd_init_space() {
+  local name="${1:-}"
+  if [ -z "$name" ] || [[ "$name" == -* ]] || [[ "$name" == */* ]] || [[ "$name" == *".."* ]]; then
+    echo "Error: nama space tidak valid: '$name'" >&2
+    exit 2
+  fi
+  shift
+  local preset="default"
+  local engine=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --preset) preset="${2:-default}"; shift 2 ;;
+      --engine) engine="${2:-}"; shift 2 ;;
+      *) echo "Opsi tidak dikenal: $1" >&2; exit 2 ;;
+    esac
+  done
+  SPACE="$name"
+  local prefix="$DATA_DIR/prefixes/$SPACE"
+  mkdir -p "$prefix"
+  if [ -n "$engine" ]; then
+    printf '%s\n' "$engine" > "$prefix/.thinkflow-engine"
+  fi
+  ensure_runtime
+  prepare_prefix "$prefix"
+  apply_preset "$prefix" "$preset"
+  "$WINESERVER_BIN" -w >/dev/null 2>&1 || true
+  echo "Space '$SPACE' siap (preset: $preset)."
 }
 
 cmd_remove_space() {
@@ -215,11 +353,271 @@ cmd_remove_space() {
   echo "Space '$name' berhasil dihapus."
 }
 
+cmd_install_fonts() {
+  local src_dir="${1:-}"
+  if [ -z "$src_dir" ] || [ ! -d "$src_dir" ]; then
+    echo "Error: direktori font tidak ditemukan: '$src_dir'" >&2
+    exit 2
+  fi
+  ensure_runtime
+  local prefix="$DATA_DIR/prefixes/$SPACE"
+  prepare_prefix "$prefix"
+
+  local font_dir="$prefix/drive_c/windows/Fonts"
+  mkdir -p "$font_dir"
+
+  local count
+  count="$(python3 - "$src_dir" "$font_dir" "$prefix" <<'PY'
+import pathlib, shutil, sys
+
+src = pathlib.Path(sys.argv[1])
+dst = pathlib.Path(sys.argv[2])
+prefix = pathlib.Path(sys.argv[3])
+exts = {".ttf", ".ttc", ".otf"}
+
+copied = []
+for f in sorted(src.iterdir()):
+    if f.is_file() and f.suffix.lower() in exts:
+        shutil.copy2(f, dst / f.name)
+        copied.append(f.name)
+
+reg_lines = [
+    "Windows Registry Editor Version 5.00",
+    "",
+    r"[HKEY_LOCAL_MACHINE\Software\Microsoft\Windows NT\CurrentVersion\Fonts]",
+]
+for fname in copied:
+    stem = pathlib.Path(fname).stem.replace("_", " ").replace("Regular", "").strip() or fname
+    reg_lines.append(f'"{stem} (TrueType)"="{fname}"')
+
+reg_lines += [
+    "",
+    r"[HKEY_CURRENT_USER\Control Panel\Desktop]",
+    '"FontSmoothing"="2"',
+    '"FontSmoothingType"=dword:00000002',
+    '"FontSmoothingGamma"=dword:00000578',
+    '"FontSmoothingOrientation"=dword:00000001',
+    "",
+]
+(prefix / ".thinkflow-fonts.reg").write_text("\n".join(reg_lines), encoding="utf-8")
+print(len(copied))
+PY
+)"
+
+  if [ "$count" -eq 0 ]; then
+    echo "Tidak ada file font (.ttf/.ttc/.otf) ditemukan di '$src_dir'."
+    rm -f "$prefix/.thinkflow-fonts.reg"
+    return 0
+  fi
+
+  WINEPREFIX="$prefix" WINEDEBUG=-all "$WINE_BIN" regedit /S "$prefix/.thinkflow-fonts.reg" >/dev/null 2>&1 || true
+  "$WINESERVER_BIN" -w >/dev/null 2>&1 || true
+  rm -f "$prefix/.thinkflow-fonts.reg"
+  echo "Berhasil memasang dan mendaftarkan $count font ke space '$SPACE' (dengan RGB font smoothing)."
+}
+
+linux_to_winpath() {
+  local p="$1"
+  local abs
+  abs="$(readlink -f "$p")"
+  printf 'Z:%s\n' "${abs//\//\\}"
+}
+
+cmd_run_app() {
+  local app="${1:-}"
+  if [ -z "$app" ]; then
+    echo "Error: path aplikasi Windows wajib diisi." >&2
+    exit 2
+  fi
+  shift
+  ensure_runtime
+  local prefix="$DATA_DIR/prefixes/$SPACE"
+  prepare_prefix "$prefix"
+
+  local persist="${THINKFLOW_WINE_PERSIST:-30}"
+  if [ "$persist" != "0" ]; then
+    WINEPREFIX="$prefix" "$WINESERVER_BIN" -p"$persist" >/dev/null 2>&1 || true
+  fi
+
+  local win_args=()
+  for arg in "$@"; do
+    if [[ "$arg" != [A-Za-z]:\\* ]] && [ -e "$arg" ]; then
+      win_args+=("$(linux_to_winpath "$arg")")
+    else
+      win_args+=("$arg")
+    fi
+  done
+
+  if [ "${#win_args[@]}" -eq 0 ]; then
+    "$WINE_BIN" "$app"
+  else
+    "$WINE_BIN" "$app" "${win_args[@]}"
+  fi
+}
+
+cmd_add_launcher() {
+  local name="" exe="" icon="application-x-ms-dos-executable" categories="Utility;" mime=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --name) name="${2:-}"; shift 2 ;;
+      --exe) exe="${2:-}"; shift 2 ;;
+      --space) SPACE="${2:-default}"; shift 2 ;;
+      --icon) icon="${2:-}"; shift 2 ;;
+      --categories) categories="${2:-}"; shift 2 ;;
+      --mime) mime="${2:-}"; shift 2 ;;
+      *) echo "Opsi tidak dikenal: $1" >&2; exit 2 ;;
+    esac
+  done
+  if [ -z "$name" ] || [ -z "$exe" ]; then
+    echo "Error: --name dan --exe wajib diisi." >&2
+    exit 2
+  fi
+  local slug
+  slug="$(printf '%s' "$name" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/-/g; s/^-+|-+$//g')"
+  local apps_dir="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+  mkdir -p "$apps_dir"
+  local desktop_file="$apps_dir/thinkflow-app-${slug}.desktop"
+  local self_bin="${HOME}/.local/bin/thinkflow-wine"
+  [ -x "$self_bin" ] || self_bin="$SELF_DIR/thinkflow-wine"
+
+  [[ "$categories" == *";" ]] || categories="${categories};"
+
+  {
+    echo "[Desktop Entry]"
+    echo "Type=Application"
+    echo "Name=${name}"
+    echo "Comment=Jalankan ${name} melalui ThinkFlow Wine (space: ${SPACE})"
+    echo "Exec=${self_bin} --space ${SPACE} run-app \"${exe}\" %F"
+    echo "Icon=${icon}"
+    echo "Terminal=false"
+    echo "StartupNotify=true"
+    echo "Categories=${categories}"
+    if [ -n "$mime" ]; then
+      [[ "$mime" == *";" ]] || mime="${mime};"
+      echo "MimeType=${mime}"
+    fi
+  } > "$desktop_file"
+  chmod 644 "$desktop_file"
+
+  if [ -n "$mime" ] && command -v xdg-mime >/dev/null 2>&1; then
+    IFS=';' read -ra mimes <<< "$mime"
+    for m in "${mimes[@]}"; do
+      [ -n "$m" ] && xdg-mime default "thinkflow-app-${slug}.desktop" "$m" >/dev/null 2>&1 || true
+    done
+  fi
+
+  refresh_kde_menu
+  echo "Launcher dibuat: $desktop_file (slug: $slug)"
+}
+
+cmd_remove_launcher() {
+  local slug="${1:-}"
+  if [ -z "$slug" ] || [[ "$slug" == */* ]] || [[ "$slug" == *".."* ]]; then
+    echo "Error: slug launcher tidak valid: '$slug'" >&2
+    exit 2
+  fi
+  local desktop_file="${XDG_DATA_HOME:-$HOME/.local/share}/applications/thinkflow-app-${slug}.desktop"
+  if [ ! -f "$desktop_file" ]; then
+    echo "Launcher '$slug' tidak ditemukan." >&2
+    exit 1
+  fi
+  rm -f "$desktop_file"
+  refresh_kde_menu
+  echo "Launcher '$slug' berhasil dihapus."
+}
+
+cmd_engines() {
+  echo "Engine tersedia:"
+  if [ -x "$OPT_DIR/runtime/bin/wine" ]; then
+    local v
+    v="$("$OPT_DIR/runtime/bin/wine" --version 2>/dev/null || echo '-')"
+    printf ' - default (%s) -> %s\n' "$v" "$OPT_DIR/runtime"
+  else
+    echo " - default (belum terpasang)"
+  fi
+  if [ -d "$ENGINES_DIR" ]; then
+    for e in "$ENGINES_DIR"/*; do
+      [ -e "$e" ] || continue
+      local ename target ev
+      ename="$(basename "$e")"
+      target="$(readlink -f "$e" 2>/dev/null || echo "$e")"
+      ev="$("$target/bin/wine" --version 2>/dev/null || echo 'invalid')"
+      printf ' - %s (%s) -> %s\n' "$ename" "$ev" "$target"
+    done
+  fi
+}
+
+cmd_register_engine() {
+  local name="${1:-}"
+  local path="${2:-}"
+  if [ -z "$name" ] || [ "$name" = "default" ] || [[ "$name" == */* ]] || [[ "$name" == *".."* ]]; then
+    echo "Error: nama engine tidak valid: '$name'" >&2
+    exit 2
+  fi
+  if [ -z "$path" ] || [ ! -x "$path/bin/wine" ]; then
+    echo "Error: '$path/bin/wine' tidak ditemukan atau tidak executable." >&2
+    exit 2
+  fi
+  mkdir -p "$ENGINES_DIR"
+  ln -sfn "$(readlink -f "$path")" "$ENGINES_DIR/$name"
+  echo "Engine '$name' berhasil didaftarkan -> $(readlink -f "$path")"
+}
+
+cmd_remove_engine() {
+  local name="${1:-}"
+  if [ -z "$name" ] || [ "$name" = "default" ] || [[ "$name" == */* ]] || [[ "$name" == *".."* ]]; then
+    echo "Error: nama engine tidak valid: '$name'" >&2
+    exit 2
+  fi
+  if [ ! -L "$ENGINES_DIR/$name" ] && [ ! -d "$ENGINES_DIR/$name" ]; then
+    echo "Engine '$name' tidak ditemukan." >&2
+    exit 1
+  fi
+  rm -rf "$ENGINES_DIR/$name"
+  echo "Engine '$name' berhasil dihapus."
+}
+
+cmd_tricks() {
+  if [ $# -eq 0 ]; then
+    echo "Penggunaan: thinkflow-wine [--space NAMA] tricks <verb...> (contoh: corefonts vcrun2022)" >&2
+    exit 2
+  fi
+  local wt_bin="$OPT_DIR/tools/winetricks"
+  if [ ! -x "$wt_bin" ]; then
+    if command -v winetricks >/dev/null 2>&1; then
+      wt_bin="$(command -v winetricks)"
+    else
+      echo "Mengunduh winetricks resmi ke $OPT_DIR/tools/winetricks..." >&2
+      mkdir -p "$OPT_DIR/tools"
+      curl -fsSL --retry 3 -o "$wt_bin" "https://raw.githubusercontent.com/Winetricks/winetricks/master/src/winetricks"
+      chmod +x "$wt_bin"
+    fi
+  fi
+
+  if [ "${1:-}" = "--version" ] || [ "${1:-}" = "-V" ] || [ "${1:-}" = "--help" ]; then
+    exec "$wt_bin" "$@"
+  fi
+
+  if ! command -v cabextract >/dev/null 2>&1; then
+    echo "Peringatan: 'cabextract' belum terpasang; beberapa paket winetricks (.cab) mungkin gagal." >&2
+  fi
+
+  ensure_runtime
+  local prefix="$DATA_DIR/prefixes/$SPACE"
+  prepare_prefix "$prefix"
+
+  WINEPREFIX="$prefix" WINE="$WINE_BIN" WINESERVER="$WINESERVER_BIN" PATH="$RUNTIME_BIN:$PATH" \
+    "$wt_bin" "$@"
+}
+
 SPACE="default"
-if [ "${1:-}" = "--space" ]; then
-  SPACE="${2:-default}"
-  shift 2
-fi
+while [ $# -gt 0 ]; do
+  case "${1:-}" in
+    --space) SPACE="${2:-default}"; shift 2 ;;
+    --engine) ENGINE_OVERRIDE="${2:-}"; shift 2 ;;
+    *) break ;;
+  esac
+done
 
 case "${1:-}" in
   ""|-h|--help|help)
@@ -229,6 +627,20 @@ case "${1:-}" in
   update)
     shift
     exec "$SELF_DIR/thinkflow-wine-update" "$@"
+    ;;
+  engines)
+    cmd_engines
+    exit 0
+    ;;
+  register-engine)
+    shift
+    cmd_register_engine "${1:-}" "${2:-}"
+    exit 0
+    ;;
+  remove-engine)
+    shift
+    cmd_remove_engine "${1:-}"
+    exit 0
     ;;
   inspect)
     shift
@@ -254,10 +666,52 @@ case "${1:-}" in
     cmd_spaces
     exit 0
     ;;
+  init-space)
+    shift
+    cmd_init_space "$@"
+    exit 0
+    ;;
   remove-space)
     shift
     cmd_remove_space "${1:-}"
     exit 0
+    ;;
+  install-fonts)
+    shift
+    if [ "${1:-}" = "--space" ]; then
+      SPACE="${2:-default}"
+      shift 2
+    fi
+    cmd_install_fonts "${1:-}"
+    exit 0
+    ;;
+  run-app)
+    shift
+    if [ "${1:-}" = "--space" ]; then
+      SPACE="${2:-default}"
+      shift 2
+    fi
+    cmd_run_app "$@"
+    exit $?
+    ;;
+  add-launcher)
+    shift
+    cmd_add_launcher "$@"
+    exit 0
+    ;;
+  remove-launcher)
+    shift
+    cmd_remove_launcher "${1:-}"
+    exit 0
+    ;;
+  tricks)
+    shift
+    if [ "${1:-}" = "--space" ]; then
+      SPACE="${2:-default}"
+      shift 2
+    fi
+    cmd_tricks "$@"
+    exit $?
     ;;
   cfg)
     ensure_runtime
