@@ -15,8 +15,9 @@ usage() {
 ThinkFlow Wine - Windows compatibility layer terisolasi
 
 Penggunaan:
-  thinkflow-wine [--space NAMA] [--engine ENGINE] <file.exe|file.msi|file.lnk|file.bat> [arg...]
-  thinkflow-wine [--space NAMA] [--engine ENGINE] run-app <win_exe_path> [file_linux...]
+  thinkflow-wine [--space NAMA] [--engine ENGINE] [--display xwayland|wayland|desktop] <file.exe|...> [arg...]
+  thinkflow-wine [--space NAMA] [--engine ENGINE] [--display xwayland|wayland|desktop] run-app <win_exe_path> [file_linux...]
+  thinkflow-wine set-display [--space NAMA] <xwayland|wayland|desktop> [WxH]
   thinkflow-wine update [--check] [--channel staging-tkg|staging|vanilla]
   thinkflow-wine engines
   thinkflow-wine register-engine <NAMA> <path_runtime_wine>
@@ -41,6 +42,76 @@ EOF
 
 ENGINES_DIR="$OPT_DIR/engines"
 ENGINE_OVERRIDE=""
+DISPLAY_OVERRIDE=""
+
+detect_screen_res() {
+  local res=""
+  if command -v kscreen-doctor >/dev/null 2>&1; then
+    res="$(kscreen-doctor -o 2>/dev/null | sed -n 's/.*Geometry: [0-9]*,[0-9]* \([0-9]*x[0-9]*\).*/\1/p' | head -n 1 || true)"
+  fi
+  if [ -z "$res" ] && command -v xrandr >/dev/null 2>&1; then
+    res="$(xrandr 2>/dev/null | sed -n 's/.* \([0-9]*x[0-9]*\)[^0-9]*\*.*$/\1/p' | head -n 1 || true)"
+  fi
+  echo "${res:-1366x768}"
+}
+
+apply_display_mode() {
+  local prefix="$1"
+  local mode="${DISPLAY_OVERRIDE:-}"
+  if [ -z "$mode" ] && [ -f "$prefix/.thinkflow-display" ]; then
+    mode="$(cat "$prefix/.thinkflow-display" 2>/dev/null || echo xwayland)"
+  fi
+  [ -n "$mode" ] || mode="xwayland"
+
+  if [ "$mode" = "wayland" ] && [ -n "${WAYLAND_DISPLAY:-}" ]; then
+    unset DISPLAY
+  fi
+}
+
+cmd_set_display() {
+  local mode="${1:-}"
+  local res="${2:-}"
+  case "$mode" in
+    xwayland|wayland|desktop) ;;
+    *)
+      echo "Penggunaan: thinkflow-wine set-display [--space NAMA] <xwayland|wayland|desktop> [WxH]" >&2
+      exit 2
+      ;;
+  esac
+  ensure_runtime
+  local prefix="$DATA_DIR/prefixes/$SPACE"
+  prepare_prefix "$prefix"
+
+  local reg_tmp
+  reg_tmp="$(mktemp /tmp/thinkflow-disp-XXXXXX.reg)"
+  if [ "$mode" = "desktop" ]; then
+    [ -n "$res" ] || res="$(detect_screen_res)"
+    cat <<REG > "$reg_tmp"
+Windows Registry Editor Version 5.00
+
+[HKEY_CURRENT_USER\Software\Wine\Explorer]
+"Desktop"="Default"
+
+[HKEY_CURRENT_USER\Software\Wine\Explorer\Desktops]
+"Default"="$res"
+REG
+    WINEPREFIX="$prefix" WINEDEBUG=-all "$WINE_BIN" regedit /S "$reg_tmp" >/dev/null 2>&1 || true
+    printf 'desktop\n' > "$prefix/.thinkflow-display"
+    echo "Mode tampilan space '$SPACE' diatur ke Virtual Desktop ($res)."
+  else
+    cat <<'REG' > "$reg_tmp"
+Windows Registry Editor Version 5.00
+
+[HKEY_CURRENT_USER\Software\Wine\Explorer]
+"Desktop"=-
+REG
+    WINEPREFIX="$prefix" WINEDEBUG=-all "$WINE_BIN" regedit /S "$reg_tmp" >/dev/null 2>&1 || true
+    printf '%s\n' "$mode" > "$prefix/.thinkflow-display"
+    echo "Mode tampilan space '$SPACE' diatur ke '$mode'."
+  fi
+  rm -f "$reg_tmp"
+  "$WINESERVER_BIN" -w >/dev/null 2>&1 || true
+}
 
 resolve_engine() {
   local prefix="$DATA_DIR/prefixes/$SPACE"
@@ -438,6 +509,7 @@ cmd_run_app() {
   if [ "$persist" != "0" ]; then
     WINEPREFIX="$prefix" "$WINESERVER_BIN" -p"$persist" >/dev/null 2>&1 || true
   fi
+  apply_display_mode "$prefix"
 
   local win_args=()
   for arg in "$@"; do
@@ -447,6 +519,10 @@ cmd_run_app() {
       win_args+=("$arg")
     fi
   done
+
+  if [[ "$app" == [A-Za-z]:/* ]]; then
+    app="${app//\//\\}"
+  fi
 
   if [[ "$app" == [Cc]:\\* ]]; then
     local rel_path="${app#?:\\}"
@@ -508,12 +584,13 @@ cmd_add_launcher() {
 
   [[ "$categories" == *";" ]] || categories="${categories};"
 
+  local desktop_exe="${exe//\\//}"
   {
     echo "[Desktop Entry]"
     echo "Type=Application"
     echo "Name=${name}"
     echo "Comment=Jalankan ${name} melalui ThinkFlow Wine (space: ${SPACE})"
-    echo "Exec=${self_bin} --space ${SPACE} run-app \"${exe}\" %F"
+    echo "Exec=${self_bin} --space ${SPACE} run-app \"${desktop_exe}\" %F"
     echo "Icon=${icon}"
     echo "Terminal=false"
     echo "StartupNotify=true"
@@ -641,6 +718,7 @@ while [ $# -gt 0 ]; do
   case "${1:-}" in
     --space) SPACE="${2:-default}"; shift 2 ;;
     --engine) ENGINE_OVERRIDE="${2:-}"; shift 2 ;;
+    --display) DISPLAY_OVERRIDE="${2:-}"; shift 2 ;;
     *) break ;;
   esac
 done
@@ -686,6 +764,15 @@ case "${1:-}" in
     ;;
   sync-menu)
     refresh_kde_menu
+    exit 0
+    ;;
+  set-display)
+    shift
+    if [ "${1:-}" = "--space" ]; then
+      SPACE="${2:-default}"
+      shift 2
+    fi
+    cmd_set_display "${1:-}" "${2:-}"
     exit 0
     ;;
   spaces)
@@ -764,6 +851,7 @@ shift
 ensure_runtime
 PREFIX="$DATA_DIR/prefixes/$SPACE"
 prepare_prefix "$PREFIX"
+apply_display_mode "$PREFIX"
 
 BEFORE_COUNT=0
 if [ -d "$APPS_WINE_DIR" ]; then
