@@ -1,0 +1,141 @@
+#!/usr/bin/env python3
+"""Detect hardware GPU Vulkan capability to choose DXVK vs WineD3D (OpenGL)."""
+
+import ctypes
+import json
+import os
+import sys
+
+DEVICE_TYPES = {
+    0: "OTHER",
+    1: "INTEGRATED_GPU",
+    2: "DISCRETE_GPU",
+    3: "VIRTUAL_GPU",
+    4: "CPU",
+}
+
+
+class VkInstanceCreateInfo(ctypes.Structure):
+    _fields_ = [
+        ("sType", ctypes.c_int),
+        ("pNext", ctypes.c_void_p),
+        ("flags", ctypes.c_uint32),
+        ("pApplicationInfo", ctypes.c_void_p),
+        ("enabledLayerCount", ctypes.c_uint32),
+        ("ppEnabledLayerNames", ctypes.c_void_p),
+        ("enabledExtensionCount", ctypes.c_uint32),
+        ("ppEnabledExtensionNames", ctypes.c_void_p),
+    ]
+
+
+class VkPhysicalDeviceProperties(ctypes.Structure):
+    _fields_ = [
+        ("apiVersion", ctypes.c_uint32),
+        ("driverVersion", ctypes.c_uint32),
+        ("vendorID", ctypes.c_uint32),
+        ("deviceID", ctypes.c_uint32),
+        ("deviceType", ctypes.c_uint32),
+        ("deviceName", ctypes.c_char * 256),
+        ("_reserved", ctypes.c_byte * 2048),
+    ]
+
+
+def probe_vulkan() -> list[dict]:
+    """Enumerate Vulkan physical devices without spawning external tools."""
+    try:
+        vk = ctypes.CDLL("libvulkan.so.1")
+    except OSError:
+        return []
+
+    inst = ctypes.c_void_p()
+    ci = VkInstanceCreateInfo(sType=1)
+    if vk.vkCreateInstance(ctypes.byref(ci), None, ctypes.byref(inst)) != 0:
+        return []
+
+    devices = []
+    try:
+        count = ctypes.c_uint32(0)
+        if vk.vkEnumeratePhysicalDevices(inst, ctypes.byref(count), None) != 0 or count.value == 0:
+            return []
+        handles = (ctypes.c_void_p * count.value)()
+        if vk.vkEnumeratePhysicalDevices(inst, ctypes.byref(count), handles) != 0:
+            return []
+        for h in handles:
+            props = VkPhysicalDeviceProperties()
+            vk.vkGetPhysicalDeviceProperties(h, ctypes.byref(props))
+            ver = props.apiVersion
+            major = (ver >> 22) & 0x7F
+            minor = (ver >> 12) & 0x3FF
+            patch = ver & 0xFFF
+            devices.append(
+                {
+                    "name": props.deviceName.decode("utf-8", errors="replace").strip("\x00"),
+                    "vendor_id": f"0x{props.vendorID:04x}",
+                    "device_id": f"0x{props.deviceID:04x}",
+                    "type": DEVICE_TYPES.get(props.deviceType, "UNKNOWN"),
+                    "is_hardware": props.deviceType in (1, 2),
+                    "vulkan_major": major,
+                    "vulkan_minor": minor,
+                    "vulkan_patch": patch,
+                    "vulkan_version": f"{major}.{minor}.{patch}",
+                }
+            )
+    finally:
+        vk.vkDestroyInstance(inst, None)
+    return devices
+
+
+def recommend_renderer() -> dict:
+    override = os.environ.get("THINKFLOW_WINE_RENDERER", "").strip().lower()
+    devices = probe_vulkan()
+    hw_devices = [d for d in devices if d["is_hardware"]]
+    best_hw = None
+    for d in hw_devices:
+        if best_hw is None or (d["vulkan_major"], d["vulkan_minor"]) > (
+            best_hw["vulkan_major"],
+            best_hw["vulkan_minor"],
+        ):
+            best_hw = d
+
+    if override in ("dxvk", "wined3d"):
+        renderer = override
+        reason = f"override via THINKFLOW_WINE_RENDERER={override}"
+    elif best_hw and (best_hw["vulkan_major"], best_hw["vulkan_minor"]) >= (1, 3):
+        renderer = "dxvk"
+        reason = f"{best_hw['name']} mendukung Vulkan {best_hw['vulkan_version']} (>= 1.3)"
+    elif best_hw:
+        renderer = "wined3d"
+        reason = (
+            f"{best_hw['name']} hanya mendukung Vulkan {best_hw['vulkan_version']} "
+            "(< 1.3); menggunakan WineD3D (OpenGL) agar stabil"
+        )
+    else:
+        renderer = "wined3d"
+        reason = "tidak ada GPU hardware Vulkan terdeteksi; menggunakan WineD3D (OpenGL)"
+
+    return {
+        "renderer": renderer,
+        "reason": reason,
+        "hardware_gpu": best_hw,
+        "all_devices": devices,
+    }
+
+
+def main() -> int:
+    args = sys.argv[1:]
+    result = recommend_renderer()
+    if "--renderer" in args:
+        print(result["renderer"])
+    elif "--json" in args:
+        print(json.dumps(result, indent=2))
+    else:
+        print(f"Renderer : {result['renderer']}")
+        print(f"Alasan   : {result['reason']}")
+        for d in result["all_devices"]:
+            hw = "HW" if d["is_hardware"] else "SW"
+            print(f"  - [{hw}] {d['name']} (Vulkan {d['vulkan_version']}, {d['type']})")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

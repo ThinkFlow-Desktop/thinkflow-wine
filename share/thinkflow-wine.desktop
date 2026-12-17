@@ -2,10 +2,10 @@
 Type=Application
 Name=ThinkFlow Wine
 Comment=Jalankan installer dan aplikasi Windows dengan ThinkFlow Wine
-Exec=/home/naufal/.local/bin/thinkflow-wine %f
+Exec=@LOCAL_BIN@/thinkflow-wine %f
 MimeType=application/x-ms-dos-executable;application/x-msi;application/x-ms-shortcut;application/x-bat;application/x-mswinurl;
 Icon=application-x-ms-dos-executable
 Terminal=false
 NoDisplay=true
 StartupNotify=true
-Categories=System;Utility;
+Categories=Utility;

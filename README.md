@@ -14,8 +14,12 @@ Lapisan kompatibilitas Windows terisolasi untuk **Debian 13 / KDE Plasma**, teri
 thinkflow-wine setup.exe          # Jalankan installer / aplikasi Windows
 thinkflow-wine update             # Cek & perbarui Wine, DXVK, VKD3D-Proton
 thinkflow-wine update --check     # Cek versi terbaru saja tanpa mengunduh
-thinkflow-wine status             # Lihat versi Wine, DXVK, VKD3D-Proton terpasang
+thinkflow-wine status             # Lihat versi Wine, DXVK, VKD3D-Proton & renderer GPU
+thinkflow-wine gpu                # Cek dukungan Vulkan GPU (DXVK vs WineD3D)
 thinkflow-wine list               # Daftar aplikasi Windows di menu KDE
+thinkflow-wine spaces             # Daftar space/prefix terisolasi
+thinkflow-wine remove-space NAMA  # Hapus space/prefix tertentu
+thinkflow-wine sync-menu          # Sinkronkan ulang shortcut menu KDE
 thinkflow-wine inspect setup.exe  # Cek arsitektur & tipe installer file .exe/.msi
 thinkflow-wine cfg                # Buka winecfg
 thinkflow-wine kill               # Hentikan semua proses Wine aktif
